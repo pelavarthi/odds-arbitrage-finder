@@ -1,0 +1,3 @@
+/odds
+*.test
+__pycache__/
