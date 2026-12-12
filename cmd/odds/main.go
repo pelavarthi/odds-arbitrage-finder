@@ -28,9 +28,14 @@ func main() {
 	if err := market.Validate(); err != nil {
 		log.Fatal(err)
 	}
-	for _, o := range market.Outcomes {
-		fmt.Printf("%s: decimal %s (%+d), implied %.2f%%\n",
-			o.Name, o.Odds, o.Odds.American(), o.Odds.ImpliedProbability()*100)
+	fair, err := market.FairOutcomes(odds.Proportional)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, o := range fair {
+		fmt.Printf("%s: decimal %s (%+d), implied %.2f%%, fair %.2f%% at %s\n",
+			o.Name, o.BookOdds, o.BookOdds.American(), o.Implied*100,
+			o.FairProbability*100, o.FairOdds)
 	}
 	fmt.Printf("overround %.4f, vig %.2f%%\n", market.Overround(), market.Vig()*100)
 }
