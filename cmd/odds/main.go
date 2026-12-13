@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
 )
 
@@ -38,4 +39,23 @@ func main() {
 			o.FairProbability*100, o.FairOdds)
 	}
 	fmt.Printf("overround %.4f, vig %.2f%%\n", market.Overround(), market.Vig()*100)
+
+	// Best prices from two books disagree enough to arbitrage: 2.10 on
+	// each side implies 0.952 in total, below 1.
+	quotes := []arbitrage.Quote{
+		{Outcome: "home", Book: "book-a", Odds: 2.10},
+		{Outcome: "away", Book: "book-b", Odds: 2.10},
+	}
+	opp, found, err := arbitrage.Detect(quotes, 100)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if found {
+		for _, leg := range opp.Legs {
+			fmt.Printf("bet $%.2f on %s at %s (%s) -> $%.2f\n",
+				leg.Stake, leg.Outcome, leg.Book, leg.Odds, leg.Payout)
+		}
+		fmt.Printf("guaranteed $%.2f on $%.2f staked, profit $%.2f (%.2f%%)\n",
+			opp.GuaranteedPayout, opp.TotalStake, opp.Profit, opp.ProfitPercent)
+	}
 }
