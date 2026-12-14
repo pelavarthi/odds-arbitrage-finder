@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/provider"
 )
 
 func main() {
@@ -57,5 +59,37 @@ func main() {
 		}
 		fmt.Printf("guaranteed $%.2f on $%.2f staked, profit $%.2f (%.2f%%)\n",
 			opp.GuaranteedPayout, opp.TotalStake, opp.Profit, opp.ProfitPercent)
+	}
+
+	// Odds arrive through providers. Each book publishes a JSON feed in
+	// its own format; ParseFeed normalizes it, and the fake provider
+	// replays it the way a real book would answer a poll. Book-a quotes
+	// American, book-b quotes decimal, and downstream cannot tell.
+	feeds := []string{
+		`{"book":"book-a","markets":[{"id":"game1-ml","event":"Home vs Away","outcomes":[
+			{"name":"home","american":-110},{"name":"away","american":-110}]}]}`,
+		`{"book":"book-b","markets":[{"id":"game1-ml","event":"Home vs Away","outcomes":[
+			{"name":"home","decimal":2.10},{"name":"away","decimal":1.80}]}]}`,
+	}
+	for _, raw := range feeds {
+		markets, err := provider.ParseFeed([]byte(raw))
+		if err != nil {
+			log.Fatal(err)
+		}
+		book, err := provider.NewFake(markets[0].Book, markets)
+		if err != nil {
+			log.Fatal(err)
+		}
+		feed, err := book.Fetch(context.Background())
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, m := range feed.Markets {
+			fmt.Printf("%s %s (%s):", feed.Book, m.ID, m.Event)
+			for _, o := range m.Outcomes {
+				fmt.Printf(" %s %s", o.Name, o.Odds)
+			}
+			fmt.Println()
+		}
 	}
 }
