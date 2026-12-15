@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/provider"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/store"
 )
 
 func main() {
@@ -71,6 +73,7 @@ func main() {
 		`{"book":"book-b","markets":[{"id":"game1-ml","event":"Home vs Away","outcomes":[
 			{"name":"home","decimal":2.10},{"name":"away","decimal":1.80}]}]}`,
 	}
+	var books []provider.Provider
 	for _, raw := range feeds {
 		markets, err := provider.ParseFeed([]byte(raw))
 		if err != nil {
@@ -80,16 +83,31 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		feed, err := book.Fetch(context.Background())
-		if err != nil {
-			log.Fatal(err)
-		}
-		for _, m := range feed.Markets {
-			fmt.Printf("%s %s (%s):", feed.Book, m.ID, m.Event)
-			for _, o := range m.Outcomes {
-				fmt.Printf(" %s %s", o.Name, o.Odds)
-			}
-			fmt.Println()
-		}
+		books = append(books, book)
 	}
+
+	// The poller fetches every book into the store; a snapshot is the
+	// fresh prices across all of them at one moment. Anything older
+	// than the max age is left out as stale, so detection never acts
+	// on a price a book stopped honoring.
+	markets := store.New()
+	poller, err := store.NewPoller(markets, 5*time.Second, books...)
+	if err != nil {
+		log.Fatal(err)
+	}
+	result := poller.PollOnce(context.Background())
+	for book, err := range result.Errors {
+		log.Fatalf("poll %s: %v", book, err)
+	}
+	snap := markets.Snapshot(time.Now(), time.Minute)
+	for _, e := range snap.Entries {
+		fmt.Printf("%s %s (%s):", e.Market.Book, e.Market.ID, e.Market.Event)
+		for _, o := range e.Market.Outcomes {
+			fmt.Printf(" %s %s", o.Name, o.Odds)
+		}
+		fmt.Printf(" (fetched %s ago)\n", time.Since(e.FetchedAt).Round(time.Millisecond))
+	}
+	fmt.Printf("%d fresh markets from %d books, %d stale\n",
+		len(snap.Entries), len(markets.Books()),
+		len(markets.Stale(time.Now(), time.Minute)))
 }
