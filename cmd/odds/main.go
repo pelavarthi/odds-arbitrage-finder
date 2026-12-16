@@ -9,6 +9,7 @@ import (
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/provider"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/staking"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/store"
 )
 
@@ -110,4 +111,30 @@ func main() {
 	fmt.Printf("%d fresh markets from %d books, %d stale\n",
 		len(snap.Entries), len(markets.Books()),
 		len(markets.Stale(time.Now(), time.Minute)))
+
+	// Sizing is its own decision. Book-a's no-vig line says home is a
+	// coin flip, but book-b offers 2.10, a 5% edge. Full Kelly would
+	// stake about 4.5% of the bankroll; half Kelly stakes half that,
+	// because the fair probability is itself an estimate.
+	bank, err := staking.NewBankroll(1000)
+	if err != nil {
+		log.Fatal(err)
+	}
+	halfKelly, err := staking.NewSizer(0.5, 0.05, 0.01)
+	if err != nil {
+		log.Fatal(err)
+	}
+	plan, bet, err := bank.Recommend(halfKelly, fair[0].FairProbability, 2.10)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("home at 2.10 vs fair %.2f%%: edge %.2f%%, full kelly %.2f%%, staking $%.2f of $1000\n",
+		plan.Probability*100, plan.Edge*100, plan.FullKelly*100, bet.Stake)
+	settled, err := bank.Settle(bet.ID, true)
+	if err != nil {
+		log.Fatal(err)
+	}
+	stats := bank.Stats()
+	fmt.Printf("home wins: profit $%.2f, bankroll $%.2f, drawdown %.2f%%\n",
+		settled.Profit, stats.Balance, stats.Drawdown*100)
 }
