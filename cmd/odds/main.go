@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/compare"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/provider"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/staking"
@@ -73,6 +74,8 @@ func main() {
 			{"name":"home","american":-110},{"name":"away","american":-110}]}]}`,
 		`{"book":"book-b","markets":[{"id":"game1-ml","event":"Home vs Away","outcomes":[
 			{"name":"home","decimal":2.10},{"name":"away","decimal":1.80}]}]}`,
+		`{"book":"book-c","markets":[{"id":"game1-ml","event":"Home vs Away","outcomes":[
+			{"name":"home","decimal":2.00},{"name":"away","decimal":1.95}]}]}`,
 	}
 	var books []provider.Provider
 	for _, raw := range feeds {
@@ -111,6 +114,41 @@ func main() {
 	fmt.Printf("%d fresh markets from %d books, %d stale\n",
 		len(snap.Entries), len(markets.Books()),
 		len(markets.Stale(time.Now(), time.Minute)))
+
+	// Comparison lines the snapshot up market by market: every book's
+	// price per outcome, best first, against the consensus fair
+	// probability. Book-b is longest on home and book-c on away, and
+	// those two best prices imply less than 1 together, so the table
+	// hands straight to arbitrage detection.
+	fresh := make([]odds.Market, len(snap.Entries))
+	for i, e := range snap.Entries {
+		fresh[i] = e.Market
+	}
+	tables, err := compare.CompareAll(fresh)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, table := range tables {
+		fmt.Printf("best prices for %s across %d books:\n", table.MarketID, len(table.Books))
+		for _, line := range table.Lines {
+			best := line.Best()
+			fmt.Printf("  %s: best %s at %s (worst %s, consensus fair %.2f%%, edge %+.2f%%)\n",
+				line.Outcome, best.Odds, best.Book, line.Worst().Odds,
+				line.Consensus*100, line.BestEdge*100)
+		}
+		fmt.Printf("  best implied sum %.4f, arbitrage: %v\n",
+			table.BestImpliedSum, table.HasArbitrage())
+		if opp, found, err := arbitrage.Detect(table.BestQuotes(), 100); err != nil {
+			log.Fatal(err)
+		} else if found {
+			for _, leg := range opp.Legs {
+				fmt.Printf("  bet $%.2f on %s at %s (%s)\n",
+					leg.Stake, leg.Outcome, leg.Book, leg.Odds)
+			}
+			fmt.Printf("  guaranteed $%.2f on $%.2f staked, profit $%.2f (%.2f%%)\n",
+				opp.GuaranteedPayout, opp.TotalStake, opp.Profit, opp.ProfitPercent)
+		}
+	}
 
 	// Sizing is its own decision. Book-a's no-vig line says home is a
 	// coin flip, but book-b offers 2.10, a 5% edge. Full Kelly would
