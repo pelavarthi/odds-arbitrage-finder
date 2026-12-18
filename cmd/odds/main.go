@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/alert"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/compare"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
@@ -148,6 +149,29 @@ func main() {
 			fmt.Printf("  guaranteed $%.2f on $%.2f staked, profit $%.2f (%.2f%%)\n",
 				opp.GuaranteedPayout, opp.TotalStake, opp.Profit, opp.ProfitPercent)
 		}
+	}
+
+	// Alerting sits on top of the tables: anything at or above 1%
+	// profit is worth a message, but only when it first appears. The
+	// second scan sees the same prices and sends nothing, which is the
+	// point — detection runs every poll, alerts should not.
+	alerter, err := alert.New(alert.Config{
+		MinProfitPercent: 1,
+		Cooldown:         10 * time.Minute,
+		TotalStake:       100,
+	}, alert.SinkFunc(func(a alert.Alert) error {
+		fmt.Println(a)
+		return nil
+	}))
+	if err != nil {
+		log.Fatal(err)
+	}
+	for scan := 1; scan <= 2; scan++ {
+		sent, err := alerter.Scan(tables, time.Now())
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("alert scan %d: %d sent\n", scan, len(sent))
 	}
 
 	// Sizing is its own decision. Book-a's no-vig line says home is a
