@@ -12,4 +12,6 @@ providers with fake implementations for tests, so nothing needs an API key.
 ```sh
 go test ./...
 go run ./cmd/odds
+python3 -m unittest backtest.test_backtest
+python3 -m backtest.backtest backtest/sample_feed.jsonl --min-profit 1
 ```
