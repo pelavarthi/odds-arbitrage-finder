@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/alert"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/compare"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/persist"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/provider"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/staking"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/store"
@@ -172,6 +175,41 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Printf("alert scan %d: %d sent\n", scan, len(sent))
+	}
+
+	// Persistence writes the snapshot and the alerted arbitrage to an
+	// append-only log, then loads it back and rebuilds the store from
+	// disk alone — what a restarted process does. A temp file stands in
+	// for the real log path here so the demo leaves nothing behind.
+	dir, err := os.MkdirTemp("", "odds-demo-*")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	recordLog, err := persist.Open(filepath.Join(dir, "odds.jsonl"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := recordLog.AppendMarkets(snap.Entries); err != nil {
+		log.Fatal(err)
+	}
+	for _, sent := range alerter.History() {
+		if err := recordLog.AppendArb(sent); err != nil {
+			log.Fatal(err)
+		}
+	}
+	records, err := recordLog.Load()
+	if err != nil {
+		log.Fatal(err)
+	}
+	restored, err := records.Restore()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("persisted %d markets and %d arbitrage(s); restored store holds %d markets from %d books\n",
+		len(records.Markets), len(records.Arbs), restored.Len(), len(restored.Books()))
+	if err := recordLog.Close(); err != nil {
+		log.Fatal(err)
 	}
 
 	// Sizing is its own decision. Book-a's no-vig line says home is a

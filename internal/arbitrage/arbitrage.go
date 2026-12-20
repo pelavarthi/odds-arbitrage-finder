@@ -26,27 +26,27 @@ type Quote struct {
 // Leg is one bet in an arbitrage: how much to stake on an outcome, at
 // which book, and what it returns if that outcome wins.
 type Leg struct {
-	Outcome string
-	Book    string
-	Odds    odds.Decimal
-	Stake   float64
-	Payout  float64
+	Outcome string       `json:"outcome"`
+	Book    string       `json:"book"`
+	Odds    odds.Decimal `json:"decimal"`
+	Stake   float64      `json:"stake"`
+	Payout  float64      `json:"payout"`
 }
 
 // Opportunity is a set of legs that profits on every outcome. Every leg
 // pays out the same GuaranteedPayout, which is what makes the profit
 // independent of the result.
 type Opportunity struct {
-	Legs             []Leg
-	TotalStake       float64
-	GuaranteedPayout float64
-	Profit           float64
+	Legs             []Leg   `json:"legs"`
+	TotalStake       float64 `json:"total_stake"`
+	GuaranteedPayout float64 `json:"guaranteed_payout"`
+	Profit           float64 `json:"profit"`
 	// ProfitPercent is profit as a percentage of the total stake:
 	// 2.5 means a $100 total stake returns $102.50 guaranteed.
-	ProfitPercent float64
+	ProfitPercent float64 `json:"profit_percent"`
 	// ImpliedSum is the sum of implied probabilities across the quotes.
 	// Below 1 is exactly the arbitrage condition.
-	ImpliedSum float64
+	ImpliedSum float64 `json:"implied_sum"`
 }
 
 // ImpliedSum adds the implied probabilities of the quotes.

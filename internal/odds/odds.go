@@ -79,18 +79,18 @@ func (d Decimal) String() string {
 
 // Outcome is one possible result of a market at one book's price.
 type Outcome struct {
-	Name string
-	Odds Decimal
+	Name string  `json:"name"`
+	Odds Decimal `json:"decimal"`
 }
 
 // Market is one book's prices for every outcome of one event, e.g. the
 // moneyline for a game. Outcomes must cover the whole event, or the
 // overround math below means nothing.
 type Market struct {
-	ID       string
-	Book     string
-	Event    string
-	Outcomes []Outcome
+	ID       string    `json:"id"`
+	Book     string    `json:"book"`
+	Event    string    `json:"event"`
+	Outcomes []Outcome `json:"outcomes"`
 }
 
 func (m Market) Validate() error {
