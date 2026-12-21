@@ -10,6 +10,7 @@ import (
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/alert"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/arbitrage"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/cli"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/compare"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/persist"
@@ -19,6 +20,11 @@ import (
 )
 
 func main() {
+	// With arguments this is the query CLI over the record log
+	// (markets, arbs, report); with none it runs the demo below.
+	if len(os.Args) > 1 {
+		os.Exit(cli.Run(os.Args[1:], os.Stdout, os.Stderr, time.Now()))
+	}
 	home, err := odds.FromAmerican(-110)
 	if err != nil {
 		log.Fatal(err)
@@ -186,7 +192,8 @@ func main() {
 		log.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	recordLog, err := persist.Open(filepath.Join(dir, "odds.jsonl"))
+	logPath := filepath.Join(dir, "odds.jsonl")
+	recordLog, err := persist.Open(logPath)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -210,6 +217,18 @@ func main() {
 		len(records.Markets), len(records.Arbs), restored.Len(), len(restored.Books()))
 	if err := recordLog.Close(); err != nil {
 		log.Fatal(err)
+	}
+
+	// The CLI is the read side of that log: same file, queried three
+	// ways. It never writes, so it can run while polling continues.
+	for _, args := range [][]string{
+		{"-log", logPath, "markets", "-market", "game1-ml"},
+		{"-log", logPath, "arbs"},
+		{"-log", logPath, "report"},
+	} {
+		if code := cli.Run(args, os.Stdout, os.Stderr, time.Now()); code != 0 {
+			log.Fatalf("cli %v: exit %d", args[2], code)
+		}
 	}
 
 	// Sizing is its own decision. Book-a's no-vig line says home is a
