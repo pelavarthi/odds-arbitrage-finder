@@ -11,6 +11,11 @@ Markets and found arbitrages persist to an append-only JSONL log
 keeps the record of what was found. The CLI (`internal/cli`) is the read
 side of that log — query markets, list arbitrages, daily report — and
 never writes to it, so it is safe to run while polling continues.
+Providers run behind `internal/resilience`: transient failures retry with
+backoff and jitter, fetches are spaced to respect each book's rate limit,
+and a circuit breaker stops polling a book that keeps failing — its last
+prices age into staleness, which detection already ignores, until a probe
+fetch shows the book is back.
 
 ## Run
 
