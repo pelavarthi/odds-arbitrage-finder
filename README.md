@@ -35,3 +35,24 @@ go run ./cmd/odds -log odds.jsonl arbs -min-profit 1 -since 24h
 go run ./cmd/odds -log odds.jsonl report                  # today's summary
 go run ./cmd/odds -log odds.jsonl report -date 2026-12-21 -json
 ```
+
+## Benchmarks
+
+`internal/bench` generates a deterministic slate (10 books x 200
+markets, an arbitrage planted in every twentieth market) and scores a
+full detection scan against it: latency percentiles, throughput, and
+found vs planted, so a scan is checked for correctness, not just
+timed.
+
+```sh
+go test ./internal/bench/ -run '^$' -bench . -benchmem
+go test ./internal/bench/ -run TestEvaluateFinds -v   # evaluation report
+```
+
+On the dev VM (numbers will differ elsewhere): one scan of 2,000
+quotes takes about 2.4 ms (p95 about 3.2 ms), roughly 400 scans/s,
+and finds all 10 planted arbitrages. Building the best-price tables
+is nearly all of that cost; detection itself is about 0.5 us per
+market, an alert scan about 67 us, and polling ten fake books into
+the store about 0.94 ms. So at this scale the poll interval and the
+books' own latency decide how fresh a price is, not the scan.
