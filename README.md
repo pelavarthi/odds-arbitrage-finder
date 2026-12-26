@@ -3,19 +3,89 @@
 Watches odds across sportsbooks, spots prices that disagree enough that
 betting every outcome still profits, and sizes the stakes.
 
-Go service for polling, the market store, arbitrage detection, and staking,
-with Python tooling for backtesting and reports. Bookmakers are pluggable
-providers with fake implementations for tests, so nothing needs an API key.
-Markets and found arbitrages persist to an append-only JSONL log
-(`internal/persist`), so a restart rebuilds the market store from disk and
-keeps the record of what was found. The CLI (`internal/cli`) is the read
-side of that log — query markets, list arbitrages, daily report — and
-never writes to it, so it is safe to run while polling continues.
-Providers run behind `internal/resilience`: transient failures retry with
-backoff and jitter, fetches are spaced to respect each book's rate limit,
-and a circuit breaker stops polling a book that keeps failing — its last
-prices age into staleness, which detection already ignores, until a probe
-fetch shows the book is back.
+Go service for polling, the market store, arbitrage detection, and
+staking, with Python tooling for backtesting and reports. Bookmakers
+are pluggable providers with fake implementations for tests and the
+demo, so nothing needs an API key or a network connection.
+
+## The idea
+
+Every price implies a probability: decimal odds of 2.10 imply
+1 / 2.10 = 47.62%. A single book prices all outcomes so the implied
+probabilities sum to more than 100% — the excess is the vig, and it is
+why betting both sides at one book always loses.
+
+Across books the picture changes. If the best price on each outcome,
+taken from different books, implies less than 100% in total, covering
+every outcome locks in a profit no matter who wins. That gap is an
+arbitrage, and it exists only until one of the books moves its price.
+
+Worked example, from the demo below. Three books price the same game:
+
+| outcome | book-a | book-b | book-c | best |
+|---------|--------|--------|--------|------|
+| home    | 1.909  | 2.100  | 2.000  | 2.100 at book-b |
+| away    | 1.909  | 1.800  | 1.950  | 1.950 at book-c |
+
+Best implied sum: 1/2.100 + 1/1.950 = 0.4762 + 0.5128 = 0.9890, under
+1. Splitting $100 in proportion to the implied probabilities —
+$48.15 on home, $51.85 on away — pays $101.11 either way: $1.11
+guaranteed, a 1.11% profit on the stake. The stake split is the whole
+trick; equal stakes would leave one outcome paying less than $100.
+
+## How it works
+
+```
+providers          store             compare            arbitrage
+(one per book) --> poll + snapshot --> best-price  -->  detect + stake
+   ^               stale excluded      tables           split
+   |                                                      |
+resilience                                          alert (threshold,
+(retry, rate limit,                                 dedupe, cooldown)
+ circuit breaker)                                         |
+                                                    persist (append-only
+                                                    JSONL log) --> CLI
+```
+
+- **Providers** (`internal/provider`) are where odds come from. Each
+  book publishes a JSON feed, American or decimal; parsing normalizes
+  to decimal odds and validates at the border, so bad input fails
+  with the market and outcome named instead of surfacing as a nonsense
+  price in the math. A fake provider replays canned snapshots for
+  tests and the demo; a real book plugs into the same interface.
+- **Resilience** (`internal/resilience`) wraps every provider:
+  transient failures retry with exponential backoff and jitter,
+  permanent ones (a bad API key) do not, fetch starts are spaced to
+  respect each book's rate limit, and a circuit breaker stops polling
+  a book that keeps failing until a probe fetch shows it is back.
+- **Store** (`internal/store`) polls all books into an in-memory
+  market store. Snapshots exclude anything older than a max age, so
+  detection never acts on a price a book stopped honoring — a down
+  book's last prices age into staleness and drop out on their own.
+- **Compare** (`internal/compare`) lines every book's version of a
+  market up into a best-price table: prices best-first per outcome,
+  each book's vig stripped to a fair probability (`internal/odds`),
+  and a consensus fair probability across books, so a best price can
+  be judged against what the market collectively thinks.
+- **Arbitrage** (`internal/arbitrage`) checks the best prices: if
+  their implied probabilities sum under 1, it splits a stake across
+  the legs so every outcome pays the same. Two-way and three-way
+  markets both work.
+- **Alert** (`internal/alert`) fires only at or above a minimum
+  profit, and only once per opportunity: legs are fingerprinted, so
+  repeat polls stay quiet while prices hold, a moved price alerts
+  again, and a cooldown keeps a flapping price from spamming.
+- **Persist** (`internal/persist`) records market snapshots and
+  alerted arbitrages to an append-only JSONL log, fsynced per append.
+  A crash can only tear the final line, which loading skips, and a
+  restart rebuilds the market store from disk alone.
+- **Staking** (`internal/staking`) sizes a single bet against a
+  bankroll with fractional Kelly: full Kelly assumes the fair
+  probability is exact, and it never is, so the demo stakes half.
+- **Backtest** (`backtest/backtest.py`) replays a recorded feed in
+  Python and measures arbitrage frequency and profit. It counts
+  episodes, not sightings — polling twice as fast should not double
+  the measured profit of the same opportunity.
 
 ## Run
 
@@ -26,7 +96,19 @@ python3 -m unittest backtest.test_backtest
 python3 -m backtest.backtest backtest/sample_feed.jsonl --min-profit 1
 ```
 
+`go run ./cmd/odds` is the demo: three fake books, one arbitrage,
+found, alerted once, persisted, restored, and queried back through
+the CLI, then a Kelly-sized bet settled. It checks its own guarantees
+as it goes — equal payouts on every leg, the second alert scan
+sending nothing, the restored store matching what was written — and
+exits nonzero if any of them break, so a clean run means the numbers
+above are real, not just printed.
+
 ## Query the log
+
+With arguments, the same binary is a read-only CLI over the record
+log. It never writes, so it is safe to run while polling continues;
+at worst it misses the record being appended.
 
 ```sh
 go run ./cmd/odds -log odds.jsonl markets                 # latest prices, stale marked
@@ -56,3 +138,15 @@ is nearly all of that cost; detection itself is about 0.5 us per
 market, an alert scan about 67 us, and polling ten fake books into
 the store about 0.94 ms. So at this scale the poll interval and the
 books' own latency decide how fresh a price is, not the scan.
+
+## Limitations
+
+- Providers are fake or recorded feeds. There is no live sportsbook
+  API wired in yet; the provider interface is where one would plug
+  in, behind the resilience wrapper and the same validation.
+- Detection assumes the quoted prices can actually be bet at the
+  computed stakes. Real books limit stakes, move prices, and
+  sometimes void bets, so a found arbitrage is a price gap, not a
+  guaranteed fill.
+- Nothing here places bets. The system finds and sizes; acting on a
+  price is a human decision.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -18,6 +19,15 @@ import (
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/staking"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/store"
 )
+
+// check is the demo's seatbelt: the printed numbers are only worth
+// reading if the guarantees behind them hold, so a broken one stops
+// the demo instead of scrolling past.
+func check(ok bool, what string) {
+	if !ok {
+		log.Fatalf("demo check failed: %s", what)
+	}
+}
 
 func main() {
 	// With arguments this is the query CLI over the record log
@@ -65,6 +75,11 @@ func main() {
 	opp, found, err := arbitrage.Detect(quotes, 100)
 	if err != nil {
 		log.Fatal(err)
+	}
+	check(found && opp.Profit > 0, "2.10 on both sides is an arbitrage")
+	for _, leg := range opp.Legs {
+		check(math.Abs(leg.Payout-opp.GuaranteedPayout) < 0.01,
+			"every leg pays the guaranteed amount")
 	}
 	if found {
 		for _, leg := range opp.Legs {
@@ -121,6 +136,8 @@ func main() {
 		}
 		fmt.Printf(" (fetched %s ago)\n", time.Since(e.FetchedAt).Round(time.Millisecond))
 	}
+	check(len(snap.Entries) == 3 && len(markets.Stale(time.Now(), time.Minute)) == 0,
+		"all three books poll fresh")
 	fmt.Printf("%d fresh markets from %d books, %d stale\n",
 		len(snap.Entries), len(markets.Books()),
 		len(markets.Stale(time.Now(), time.Minute)))
@@ -148,6 +165,8 @@ func main() {
 		}
 		fmt.Printf("  best implied sum %.4f, arbitrage: %v\n",
 			table.BestImpliedSum, table.HasArbitrage())
+		check(table.HasArbitrage() && table.BestImpliedSum < 1,
+			"best prices across books imply under 100%")
 		if opp, found, err := arbitrage.Detect(table.BestQuotes(), 100); err != nil {
 			log.Fatal(err)
 		} else if found {
@@ -181,6 +200,8 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Printf("alert scan %d: %d sent\n", scan, len(sent))
+		// First scan alerts, second sees the same prices and stays quiet.
+		check(len(sent) == 2-scan, "alerts fire once per opportunity")
 	}
 
 	// Persistence writes the snapshot and the alerted arbitrage to an
@@ -213,6 +234,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	check(len(records.Markets) == 3 && len(records.Arbs) == 1 &&
+		restored.Len() == 3 && len(restored.Books()) == 3,
+		"the log restores what was written")
 	fmt.Printf("persisted %d markets and %d arbitrage(s); restored store holds %d markets from %d books\n",
 		len(records.Markets), len(records.Arbs), restored.Len(), len(restored.Books()))
 	if err := recordLog.Close(); err != nil {
@@ -256,4 +280,7 @@ func main() {
 	stats := bank.Stats()
 	fmt.Printf("home wins: profit $%.2f, bankroll $%.2f, drawdown %.2f%%\n",
 		settled.Profit, stats.Balance, stats.Drawdown*100)
+	check(bet.Stake > 0 && bet.Stake <= 50 && settled.Profit > 0,
+		"half Kelly stakes inside the 5% cap and settles in profit")
+	fmt.Println("demo ok: arbitrage found, alerted once, persisted, restored, and settled")
 }
