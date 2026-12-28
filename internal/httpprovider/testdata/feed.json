@@ -1,0 +1,1 @@
+{"book":"book-a","markets":[{"event":"Home vs Away","id":"game1-ml","outcomes":[{"american":-110,"name":"home"},{"decimal":1.91,"name":"away"}]},{"event":"Cats vs Dogs","id":"game2-ml","outcomes":[{"american":150,"name":"cats"},{"american":220,"name":"draw"},{"american":-200,"name":"dogs"}]}]}
