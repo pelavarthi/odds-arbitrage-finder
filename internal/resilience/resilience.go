@@ -1,5 +1,7 @@
 // Package resilience wraps a provider so a misbehaving book cannot
-// take the poller down with it.
+// take the poller down with it. Guarded covers a single book's
+// provider.Provider; GuardFunc applies the same policy to any fetch
+// function, for sources that return many books at once.
 //
 // Real books fail in boring ways: a request times out, the API rate
 // limits you, the feed goes down for ten minutes. Guarded handles
@@ -134,11 +136,12 @@ type Stats struct {
 	LastError           error
 }
 
-// Guarded is a provider.Provider with retries, rate limiting, and a
-// circuit breaker around an inner provider. It is safe for concurrent
-// use, though the poller already fetches each book from one goroutine.
-type Guarded struct {
-	inner  provider.Provider
+// core is the retry / rate-limit / circuit-breaker state machine
+// shared by Guarded and GuardedFunc. It knows nothing about what a
+// fetch returns, only whether it failed, so the same policy can guard
+// a single book's feed and a multi-book source alike.
+type core struct {
+	name   string
 	policy Policy
 
 	// Injectable for tests; production uses the real clock.
@@ -159,16 +162,15 @@ type Guarded struct {
 	lastError   error
 }
 
-// New wraps inner with the given policy.
-func New(inner provider.Provider, policy Policy) (*Guarded, error) {
-	if inner == nil || inner.Name() == "" {
+func newCore(name string, policy Policy) (*core, error) {
+	if name == "" {
 		return nil, fmt.Errorf("provider with a name is required")
 	}
 	if err := policy.validate(); err != nil {
-		return nil, fmt.Errorf("provider %q: %w", inner.Name(), err)
+		return nil, fmt.Errorf("provider %q: %w", name, err)
 	}
-	return &Guarded{
-		inner:  inner,
+	return &core{
+		name:   name,
 		policy: policy,
 		now:    time.Now,
 		sleep:  sleepCtx,
@@ -181,74 +183,69 @@ func New(inner provider.Provider, policy Policy) (*Guarded, error) {
 	}, nil
 }
 
-func (g *Guarded) Name() string { return g.inner.Name() }
-
-// Fetch runs the inner provider under the policy: wait for the rate
-// limit, check the circuit, retry transient failures with backoff.
-// A permanent error or a cancelled context stops retrying at once.
-// While the circuit is open it returns ErrCircuitOpen immediately
-// and the book's stored prices simply age toward stale.
-func (g *Guarded) Fetch(ctx context.Context) (provider.Feed, error) {
-	probe, err := g.admit()
+// run executes fetch under the policy: wait for the rate limit, check
+// the circuit, retry transient failures with backoff. A permanent
+// error or a cancelled context stops retrying at once. While the
+// circuit is open it returns ErrCircuitOpen immediately and the
+// book's stored prices simply age toward stale.
+func (c *core) run(ctx context.Context, fetch func(ctx context.Context) error) error {
+	probe, err := c.admit()
 	if err != nil {
-		return provider.Feed{}, err
+		return err
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < g.policy.MaxAttempts; attempt++ {
+	for attempt := 0; attempt < c.policy.MaxAttempts; attempt++ {
 		if attempt > 0 {
-			if err := g.sleep(ctx, g.backoff(attempt)); err != nil {
-				g.finish(probe, err)
-				return provider.Feed{}, err
+			if err := c.sleep(ctx, c.backoff(attempt)); err != nil {
+				c.finish(probe, err)
+				return err
 			}
 		}
-		if err := g.waitTurn(ctx); err != nil {
-			g.finish(probe, err)
-			return provider.Feed{}, err
+		if err := c.waitTurn(ctx); err != nil {
+			c.finish(probe, err)
+			return err
 		}
-		feed, err := g.inner.Fetch(ctx)
-		g.countAttempt()
+		err := fetch(ctx)
+		c.countAttempt()
 		if err == nil {
-			g.finish(probe, nil)
-			return feed, nil
+			c.finish(probe, nil)
+			return nil
 		}
 		lastErr = err
 		if IsPermanent(err) || ctx.Err() != nil {
 			break
 		}
 	}
-	g.finish(probe, lastErr)
-	return provider.Feed{}, lastErr
+	c.finish(probe, lastErr)
+	return lastErr
 }
 
-// backoff is the wait before retry number attempt (1-based): base
-// doubled per retry, capped, plus jitter so books that failed
-// together do not retry in lockstep.
-func (g *Guarded) backoff(attempt int) time.Duration {
-	d := g.policy.BaseDelay << (attempt - 1)
-	if d > g.policy.MaxDelay || d <= 0 {
-		d = g.policy.MaxDelay
+func (c *core) backoff(attempt int) time.Duration {
+	d := c.policy.BaseDelay << (attempt - 1)
+	if d > c.policy.MaxDelay || d <= 0 {
+		d = c.policy.MaxDelay
 	}
-	return d + g.jitter(d)
+	return d + c.jitter(d)
 }
 
 // admit checks the circuit before a fetch. It reports whether this
 // fetch is the half-open probe, so finish knows a failure reopens
 // the circuit immediately instead of counting toward the threshold.
-func (g *Guarded) admit() (probe bool, err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.state == Open && g.now().Sub(g.openedAt) >= g.policy.Cooldown {
-		g.state = HalfOpen
+func (c *core) admit() (probe bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == Open && c.now().Sub(c.openedAt) >= c.policy.Cooldown {
+		c.state = HalfOpen
 	}
-	switch g.state {
+	switch c.state {
 	case Open:
-		return false, fmt.Errorf("provider %q: %w, last error: %v", g.Name(), ErrCircuitOpen, g.lastError)
+		return false, fmt.Errorf("provider %q: %w, last error: %v", c.name, ErrCircuitOpen, c.lastError)
 	case HalfOpen:
-		if g.probing {
-			return false, fmt.Errorf("provider %q: %w, probe in flight", g.Name(), ErrCircuitOpen)
+		if c.probing {
+			return false, fmt.Errorf("provider %q: %w, probe in flight", c.name, ErrCircuitOpen)
 		}
-		g.probing = true
+		c.probing = true
 		return true, nil
 	default:
 		return false, nil
@@ -260,78 +257,158 @@ func (g *Guarded) admit() (probe bool, err error) {
 // streak and opens the circuit at the threshold, or at once for a
 // failed probe. A cancelled context says nothing about the book's
 // health, so it is not counted as a failure.
-func (g *Guarded) finish(probe bool, err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+func (c *core) finish(probe bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if probe {
-		g.probing = false
+		c.probing = false
 	}
 	if err == nil {
-		g.successes++
-		g.consecutive = 0
-		g.state = Closed
-		g.lastSuccess = g.now()
-		g.lastError = nil
+		c.successes++
+		c.consecutive = 0
+		c.state = Closed
+		c.lastSuccess = c.now()
+		c.lastError = nil
 		return
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		if probe {
-			g.state = Open
-			g.openedAt = g.now()
+			c.state = Open
+			c.openedAt = c.now()
 		}
 		return
 	}
-	g.failures++
-	g.consecutive++
-	g.lastError = err
-	if probe || g.consecutive >= g.policy.FailureThreshold {
-		g.state = Open
-		g.openedAt = g.now()
+	c.failures++
+	c.consecutive++
+	c.lastError = err
+	if probe || c.consecutive >= c.policy.FailureThreshold {
+		c.state = Open
+		c.openedAt = c.now()
 	}
 }
 
 // waitTurn enforces MinInterval between fetch starts. The slot is
 // reserved under the lock so concurrent fetches queue up spaced out
 // instead of all waking at once.
-func (g *Guarded) waitTurn(ctx context.Context) error {
-	g.mu.Lock()
-	now := g.now()
+func (c *core) waitTurn(ctx context.Context) error {
+	c.mu.Lock()
+	now := c.now()
 	start := now
-	if earliest := g.lastStart.Add(g.policy.MinInterval); earliest.After(now) {
+	if earliest := c.lastStart.Add(c.policy.MinInterval); earliest.After(now) {
 		start = earliest
 	}
-	g.lastStart = start
-	g.mu.Unlock()
+	c.lastStart = start
+	c.mu.Unlock()
 	if wait := start.Sub(now); wait > 0 {
-		return g.sleep(ctx, wait)
+		return c.sleep(ctx, wait)
 	}
 	return ctx.Err()
 }
 
-func (g *Guarded) countAttempt() {
-	g.mu.Lock()
-	g.attempts++
-	g.mu.Unlock()
+func (c *core) countAttempt() {
+	c.mu.Lock()
+	c.attempts++
+	c.mu.Unlock()
 }
 
-// Stats snapshots the counters and circuit state.
-func (g *Guarded) Stats() Stats {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	state := g.state
-	if state == Open && g.now().Sub(g.openedAt) >= g.policy.Cooldown {
+func (c *core) stats() Stats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.state
+	if state == Open && c.now().Sub(c.openedAt) >= c.policy.Cooldown {
 		state = HalfOpen
 	}
 	return Stats{
 		State:               state,
-		Attempts:            g.attempts,
-		Successes:           g.successes,
-		Failures:            g.failures,
-		ConsecutiveFailures: g.consecutive,
-		LastSuccess:         g.lastSuccess,
-		LastError:           g.lastError,
+		Attempts:            c.attempts,
+		Successes:           c.successes,
+		Failures:            c.failures,
+		ConsecutiveFailures: c.consecutive,
+		LastSuccess:         c.lastSuccess,
+		LastError:           c.lastError,
 	}
 }
+
+// Guarded is a provider.Provider with retries, rate limiting, and a
+// circuit breaker around an inner provider. It is safe for concurrent
+// use, though the poller already fetches each book from one goroutine.
+type Guarded struct {
+	inner provider.Provider
+	core  *core
+}
+
+// New wraps inner with the given policy.
+func New(inner provider.Provider, policy Policy) (*Guarded, error) {
+	if inner == nil {
+		return nil, fmt.Errorf("provider with a name is required")
+	}
+	c, err := newCore(inner.Name(), policy)
+	if err != nil {
+		return nil, err
+	}
+	return &Guarded{inner: inner, core: c}, nil
+}
+
+func (g *Guarded) Name() string { return g.inner.Name() }
+
+// Fetch runs the inner provider under the policy. See core.run.
+func (g *Guarded) Fetch(ctx context.Context) (provider.Feed, error) {
+	var feed provider.Feed
+	err := g.core.run(ctx, func(ctx context.Context) error {
+		fetched, err := g.inner.Fetch(ctx)
+		if err == nil {
+			feed = fetched
+		}
+		return err
+	})
+	if err != nil {
+		return provider.Feed{}, err
+	}
+	return feed, nil
+}
+
+// Stats snapshots the counters and circuit state.
+func (g *Guarded) Stats() Stats { return g.core.stats() }
+
+// GuardedFunc is the same guard around any fetch function, for
+// sources that do not fit provider.Provider — an aggregator that
+// returns one feed per book in a single call, say. Unlike Guarded, a
+// failed Fetch still returns whatever the last attempt produced
+// alongside the error, so a caller can use a partial result (the
+// sports that did answer) instead of throwing it away.
+type GuardedFunc[T any] struct {
+	name  string
+	fetch func(ctx context.Context) (T, error)
+	core  *core
+}
+
+// GuardFunc wraps fetch with the given policy under name.
+func GuardFunc[T any](name string, fetch func(ctx context.Context) (T, error), policy Policy) (*GuardedFunc[T], error) {
+	if fetch == nil {
+		return nil, fmt.Errorf("provider %q: fetch function is required", name)
+	}
+	c, err := newCore(name, policy)
+	if err != nil {
+		return nil, err
+	}
+	return &GuardedFunc[T]{name: name, fetch: fetch, core: c}, nil
+}
+
+func (g *GuardedFunc[T]) Name() string { return g.name }
+
+// Fetch runs the fetch function under the policy. See core.run.
+func (g *GuardedFunc[T]) Fetch(ctx context.Context) (T, error) {
+	var result T
+	err := g.core.run(ctx, func(ctx context.Context) error {
+		fetched, err := g.fetch(ctx)
+		result = fetched
+		return err
+	})
+	return result, err
+}
+
+// Stats snapshots the counters and circuit state.
+func (g *GuardedFunc[T]) Stats() Stats { return g.core.stats() }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {

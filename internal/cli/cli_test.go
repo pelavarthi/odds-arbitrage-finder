@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -86,7 +87,7 @@ func run(t *testing.T, path string, args ...string) (string, string, int) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	full := append([]string{"-log", path}, args...)
-	code := Run(full, &stdout, &stderr, now)
+	code := Run(context.Background(), full, &stdout, &stderr, now)
 	return stdout.String(), stderr.String(), code
 }
 
@@ -234,11 +235,11 @@ func TestUsageErrors(t *testing.T) {
 		}
 	}
 	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"help"}, &stdout, &stderr, now); code != 0 ||
+	if code := Run(context.Background(), []string{"help"}, &stdout, &stderr, now); code != 0 ||
 		!strings.Contains(stdout.String(), "markets") {
 		t.Errorf("help: code %d out %q", code, stdout.String())
 	}
-	if code := Run([]string{"-bogus"}, &stdout, &stderr, now); code != 2 {
+	if code := Run(context.Background(), []string{"-bogus"}, &stdout, &stderr, now); code != 2 {
 		t.Errorf("bad global flag: code = %d, want 2", code)
 	}
 }

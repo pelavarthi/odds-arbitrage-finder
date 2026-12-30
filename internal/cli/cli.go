@@ -10,12 +10,17 @@
 //	odds [-log odds.jsonl] markets [-book b] [-market id] [-fresh]
 //	odds [-log odds.jsonl] arbs [-min-profit 1] [-since 24h] [-limit 20]
 //	odds [-log odds.jsonl] report [-date 2026-12-21]
+//	odds run [-interval 1m] [-sport basketball_nba] [-kalshi-series KX...]
+//
+// run is the exception: it polls the live feeds and prints alerts
+// instead of reading the log, and stops cleanly when ctx ends.
 //
 // Every command takes -json for machine-readable output instead of the
 // human tables.
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -37,6 +42,7 @@ commands:
             best-price table across books
   arbs      arbitrages found, newest first
   report    one day's summary: snapshots, books, arbitrages, profit
+  run       poll live feeds and print arbitrage alerts as they fire
 
 flags:
   -log path   record log to read (default "odds.jsonl")
@@ -48,8 +54,9 @@ run "odds <command> -h" for a command's flags; no arguments runs the demo
 // Run executes one CLI invocation and returns the process exit code:
 // 0 on success, 1 when the log cannot be read, 2 on a usage error.
 // now is passed in so ages, -since, and the report's default day are
-// testable without waiting on a clock.
-func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
+// testable without waiting on a clock. ctx only matters to run,
+// which polls until ctx is cancelled and then exits 0.
+func Run(ctx context.Context, args []string, stdout, stderr io.Writer, now time.Time) int {
 	logPath := "odds.jsonl"
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		switch {
@@ -72,6 +79,10 @@ func Run(args []string, stdout, stderr io.Writer, now time.Time) int {
 	if args[0] == "help" {
 		fmt.Fprint(stdout, usageText)
 		return 0
+	}
+
+	if args[0] == "run" {
+		return runLive(ctx, args[1:], stdout, stderr)
 	}
 
 	records, err := persist.Load(logPath)

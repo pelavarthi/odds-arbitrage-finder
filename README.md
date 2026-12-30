@@ -6,7 +6,9 @@ betting every outcome still profits, and sizes the stakes.
 Go service for polling, the market store, arbitrage detection, and
 staking, with Python tooling for backtesting and reports. Bookmakers
 are pluggable providers with fake implementations for tests and the
-demo, so nothing needs an API key or a network connection.
+demo, so nothing needs an API key or a network connection — and real
+feeds (The Odds API, Kalshi's public data) plug into the same loop
+when a key is available.
 
 ## The idea
 
@@ -82,6 +84,14 @@ resilience                                          alert (threshold,
 - **Staking** (`internal/staking`) sizes a single bet against a
   bankroll with fractional Kelly: full Kelly assumes the fair
   probability is exact, and it never is, so the demo stakes half.
+- **Live feeds** (`internal/httpprovider`, `internal/oddsapi`,
+  `internal/kalshi`, `internal/live`) poll real prices through the
+  same store/compare/alert path. The Odds API returns a feed per
+  bookmaker per call, so the live loop polls *sources* (many feeds)
+  rather than single-book providers, each behind the resilience
+  guard; Kalshi's public yes/no prices convert to decimal odds at
+  the ask. A failing source never blocks the others, and a partial
+  result (one sport of several answering) is used, not discarded.
 - **Backtest** (`backtest/backtest.py`) replays a recorded feed in
   Python and measures arbitrage frequency and profit. It counts
   episodes, not sightings — polling twice as fast should not double
@@ -103,6 +113,21 @@ as it goes — equal payouts on every leg, the second alert scan
 sending nothing, the restored store matching what was written — and
 exits nonzero if any of them break, so a clean run means the numbers
 above are real, not just printed.
+
+## Poll live feeds
+
+```sh
+ODDS_API_KEY=... go run ./cmd/odds run -sport basketball_nba
+go run ./cmd/odds run -kalshi-series KXFEDDECISION -interval 30s
+go run ./cmd/odds run -sport basketball_nba -once   # one poll, then exit
+```
+
+`run` polls on `-interval` (default 1m), scans the fresh snapshot,
+and prints alerts as they fire; Ctrl-C stops it cleanly. Each
+`-sport` is one The Odds API call per poll, so the interval is a
+credit decision: the free tier is 500 credits a month, and polling
+one sport every minute would burn that in about eight hours. Kalshi
+reads are free and need no key.
 
 ## Query the log
 
@@ -141,9 +166,10 @@ books' own latency decide how fresh a price is, not the scan.
 
 ## Limitations
 
-- Providers are fake or recorded feeds. There is no live sportsbook
-  API wired in yet; the provider interface is where one would plug
-  in, behind the resilience wrapper and the same validation.
+- Live polling does not budget API credits yet: `-interval` and the
+  `-sport` list are the only knobs, and the defaults will exhaust a
+  free The Odds API key if left running. Quota-aware polling is
+  planned; until then, poll sparingly or use `-once`.
 - Detection assumes the quoted prices can actually be bet at the
   computed stakes. Real books limit stakes, move prices, and
   sometimes void bets, so a found arbitrage is a price gap, not a

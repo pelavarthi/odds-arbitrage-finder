@@ -6,7 +6,9 @@ import (
 	"log"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/alert"
@@ -30,10 +32,15 @@ func check(ok bool, what string) {
 }
 
 func main() {
-	// With arguments this is the query CLI over the record log
-	// (markets, arbs, report); with none it runs the demo below.
+	// With arguments this is the CLI: query commands over the record
+	// log (markets, arbs, report) or run, which polls the live feeds
+	// until interrupted. With none it runs the demo below.
 	if len(os.Args) > 1 {
-		os.Exit(cli.Run(os.Args[1:], os.Stdout, os.Stderr, time.Now()))
+		ctx, stop := signal.NotifyContext(context.Background(),
+			os.Interrupt, syscall.SIGTERM)
+		code := cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, time.Now())
+		stop()
+		os.Exit(code)
 	}
 	home, err := odds.FromAmerican(-110)
 	if err != nil {
@@ -250,7 +257,7 @@ func main() {
 		{"-log", logPath, "arbs"},
 		{"-log", logPath, "report"},
 	} {
-		if code := cli.Run(args, os.Stdout, os.Stderr, time.Now()); code != 0 {
+		if code := cli.Run(context.Background(), args, os.Stdout, os.Stderr, time.Now()); code != 0 {
 			log.Fatalf("cli %v: exit %d", args[2], code)
 		}
 	}

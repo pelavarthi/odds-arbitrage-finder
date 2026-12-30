@@ -42,8 +42,8 @@ type fakeClock struct {
 }
 
 func (c *fakeClock) install(g *Guarded) {
-	g.now = func() time.Time { return c.now }
-	g.sleep = func(ctx context.Context, d time.Duration) error {
+	g.core.now = func() time.Time { return c.now }
+	g.core.sleep = func(ctx context.Context, d time.Duration) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -51,7 +51,7 @@ func (c *fakeClock) install(g *Guarded) {
 		c.now = c.now.Add(d)
 		return nil
 	}
-	g.jitter = func(time.Duration) time.Duration { return 0 }
+	g.core.jitter = func(time.Duration) time.Duration { return 0 }
 }
 
 func testPolicy() Policy {
