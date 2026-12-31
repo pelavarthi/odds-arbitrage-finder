@@ -64,6 +64,10 @@ resilience                                          alert (threshold,
   market store. Snapshots exclude anything older than a max age, so
   detection never acts on a price a book stopped honoring — a down
   book's last prices age into staleness and drop out on their own.
+  Age runs on the book's own priced time (`last_update`) when the
+  feed carries one, not on fetch time, so a lagging book whose
+  prices stopped moving drops out even while its fetches succeed,
+  and re-polling an unchanged price never makes it fresh again.
 - **Compare** (`internal/compare`) lines every book's version of a
   market up into a best-price table: prices best-first per outcome,
   each book's vig stripped to a fair probability (`internal/odds`),
@@ -123,7 +127,10 @@ go run ./cmd/odds run -sport basketball_nba -once   # one poll, then exit
 ```
 
 `run` polls on `-interval` (default 1m), scans the fresh snapshot,
-and prints alerts as they fire; Ctrl-C stops it cleanly. Each
+and prints alerts as they fire; Ctrl-C stops it cleanly. Each poll
+line reports stale markets and names the stale books, and `-max-age`
+(default twice the interval, at least 10m) is the oldest priced
+time detection will use. Each
 `-sport` is one The Odds API call per poll, so the interval is a
 credit decision: the free tier is 500 credits a month, and polling
 one sport every minute would burn that in about eight hours. Kalshi

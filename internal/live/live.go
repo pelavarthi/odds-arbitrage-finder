@@ -80,9 +80,11 @@ func Guarded(src Source, policy resilience.Policy) (Source, error) {
 }
 
 // Config tunes the loop. Interval is the poll cadence; MaxAge is how
-// old a price may be and still enter detection, so a book that fails
-// one poll keeps contributing until its prices age past MaxAge. The
-// rest is the alerting policy, passed through to the alerter.
+// old a price may be — by the book's own priced time when the feed
+// carries one — and still enter detection. A book that fails a poll
+// or stops repricing keeps contributing until its prices age past
+// MaxAge, then drops out instead of anchoring a phantom arbitrage.
+// The rest is the alerting policy, passed through to the alerter.
 type Config struct {
 	Interval         time.Duration
 	MaxAge           time.Duration
@@ -109,10 +111,13 @@ func (c Config) validate() error {
 type Report struct {
 	At            time.Time
 	Changed       map[string]int
+	Unchanged     map[string]int // re-polled at the same price and priced time
 	Errors        map[string]error
 	CompareErrors map[string]error
-	FreshMarkets  int // store entries inside MaxAge at scan time
-	Tables        int // markets lined up for detection
+	FreshMarkets  int      // store entries inside MaxAge at scan time
+	StaleMarkets  int      // entries kept out of detection by MaxAge
+	StaleBooks    []string // books with at least one stale entry, sorted
+	Tables        int      // markets lined up for detection
 	Alerts        []alert.Alert
 	ScanError     error // alerter/sink failure, if any
 }
@@ -181,6 +186,7 @@ func (r *Runner) Store() *store.Store { return r.store }
 func (r *Runner) PollOnce(ctx context.Context) Report {
 	report := Report{
 		Changed:       make(map[string]int),
+		Unchanged:     make(map[string]int),
 		Errors:        make(map[string]error),
 		CompareErrors: make(map[string]error),
 	}
@@ -194,14 +200,15 @@ func (r *Runner) PollOnce(ctx context.Context) Report {
 			mu.Lock()
 			defer mu.Unlock()
 			for _, feed := range feeds {
-				changed, updateErr := r.store.Update(feed)
+				stats, updateErr := r.store.UpdateDetailed(feed)
 				if updateErr != nil {
 					if err == nil {
 						err = updateErr
 					}
 					continue
 				}
-				report.Changed[feed.Book] += changed
+				report.Changed[feed.Book] += stats.Changed
+				report.Unchanged[feed.Book] += stats.Unchanged
 			}
 			if err != nil {
 				report.Errors[src.Name()] = err
@@ -213,6 +220,16 @@ func (r *Runner) PollOnce(ctx context.Context) Report {
 	report.At = r.now()
 	snap := r.store.Snapshot(report.At, r.cfg.MaxAge)
 	report.FreshMarkets = len(snap.Entries)
+	stale := r.store.Stale(report.At, r.cfg.MaxAge)
+	report.StaleMarkets = len(stale)
+	seenStale := make(map[string]bool)
+	for _, e := range stale {
+		if !seenStale[e.Market.Book] {
+			seenStale[e.Market.Book] = true
+			report.StaleBooks = append(report.StaleBooks, e.Market.Book)
+		}
+	}
+	sort.Strings(report.StaleBooks)
 	tables := tablesFrom(snap.Entries, report.CompareErrors)
 	report.Tables = len(tables)
 	alerts, err := r.alerter.Scan(tables, report.At)

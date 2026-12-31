@@ -48,7 +48,7 @@ func (s *stringList) Set(value string) error {
 func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("run", stderr)
 	interval := fs.Duration("interval", time.Minute, "poll interval")
-	maxAge := fs.Duration("max-age", 0, "oldest price detection will use (default twice the interval)")
+	maxAge := fs.Duration("max-age", 0, "oldest priced time detection will use (default twice the interval, at least 10m)")
 	minProfit := fs.Float64("min-profit", 1, "alert at or above this profit percent")
 	stake := fs.Float64("stake", 100, "total stake the alert split is sized on")
 	cooldown := fs.Duration("cooldown", 10*time.Minute, "quiet period before an unchanged arbitrage re-alerts")
@@ -64,7 +64,10 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *maxAge == 0 {
-		*maxAge = 2 * *interval
+		// Priced time, not fetch time: a quiet book may not
+		// reprice for minutes, so twice a short interval would
+		// filter out honest prices. Ten minutes is the floor.
+		*maxAge = max(2**interval, 10*time.Minute)
 	}
 
 	var sources []live.Source
@@ -131,9 +134,13 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		for _, n := range report.Changed {
 			changed += n
 		}
-		fmt.Fprintf(stdout, "%s poll: %d changed, %d fresh markets, %d tables, %d alert(s)\n",
+		fmt.Fprintf(stdout, "%s poll: %d changed, %d fresh markets, %d stale, %d tables, %d alert(s)\n",
 			report.At.Format("15:04:05"), changed, report.FreshMarkets,
-			report.Tables, len(report.Alerts))
+			report.StaleMarkets, report.Tables, len(report.Alerts))
+		if len(report.StaleBooks) > 0 {
+			fmt.Fprintf(stdout, "  stale books (priced too long ago): %s\n",
+				strings.Join(report.StaleBooks, ", "))
+		}
 		for _, name := range sortedKeys(report.Errors) {
 			fmt.Fprintf(stderr, "run: source %s: %v\n", name, report.Errors[name])
 		}

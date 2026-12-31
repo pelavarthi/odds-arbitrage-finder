@@ -191,9 +191,9 @@ func (c *Client) Odds(ctx context.Context, sport string) ([]provider.Feed, error
 	return feeds, nil
 }
 
-// The wire shapes, trimmed to what the mapping reads. Timestamps the
-// API sends (commence_time, last_update) are decoded now so a shape
-// change surfaces here; freshness handling builds on them later.
+// The wire shapes, trimmed to what the mapping reads. last_update
+// becomes the market's UpdatedAt: it is when the book priced the
+// market, which can lag the fetch by minutes on a quiet game.
 type sportJSON struct {
 	Key          string `json:"key"`
 	Group        string `json:"group"`
@@ -327,10 +327,15 @@ func (b bookmakerJSON) h2hMarket(ev eventJSON, format OddsFormat) (odds.Market, 
 				"event %q book %q: h2h market missing %q", ev.ID, b.Key, team)
 		}
 	}
+	updatedAt := found.LastUpdate
+	if updatedAt.IsZero() {
+		updatedAt = b.LastUpdate
+	}
 	market := odds.Market{
-		ID:    ev.ID + ":h2h",
-		Book:  b.Key,
-		Event: ev.AwayTeam + " @ " + ev.HomeTeam,
+		ID:        ev.ID + ":h2h",
+		Book:      b.Key,
+		Event:     ev.AwayTeam + " @ " + ev.HomeTeam,
+		UpdatedAt: updatedAt,
 		Outcomes: []odds.Outcome{
 			{Name: ev.HomeTeam, Odds: prices[ev.HomeTeam]},
 			{Name: ev.AwayTeam, Odds: prices[ev.AwayTeam]},

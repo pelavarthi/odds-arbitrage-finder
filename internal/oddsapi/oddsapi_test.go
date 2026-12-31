@@ -142,7 +142,13 @@ func TestOddsFeedsStoreAndCompare(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	snap := s.Snapshot(time.Now().Add(time.Minute), time.Hour)
+	// Freshness runs on the book's last_update inside the fixture
+	// (21:58Z), not on whenever this test fetched it.
+	priced := time.Date(2026, 12, 28, 21, 58, 11, 0, time.UTC)
+	if got := feeds[0].Markets[0].UpdatedAt; !got.Equal(priced) {
+		t.Errorf("draftkings updated_at = %v, want %v", got, priced)
+	}
+	snap := s.Snapshot(priced.Add(time.Minute), time.Hour)
 	if len(snap.Entries) != 2 {
 		t.Fatalf("snapshot entries = %d", len(snap.Entries))
 	}

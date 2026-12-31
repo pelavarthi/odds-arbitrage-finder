@@ -285,3 +285,107 @@ func TestConcurrentPollAndRead(t *testing.T) {
 		t.Errorf("len = %d, want 4 books", s.Len())
 	}
 }
+
+// A book that lags: fetched just now, priced ten minutes ago. The
+// price is ten minutes old and must not enter a one-minute snapshot
+// just because our fetch was quick.
+func TestLaggingBookIsStaleByPricedTime(t *testing.T) {
+	s := New()
+	m := market("book-a", "game1-ml", 2.10, 1.80)
+	m.UpdatedAt = t0
+	if _, err := s.Update(feed("book-a", t0.Add(10*time.Minute), m)); err != nil {
+		t.Fatal(err)
+	}
+	e, ok := s.Get("book-a", "game1-ml")
+	if !ok {
+		t.Fatal("entry missing")
+	}
+	if e.Lag() != 10*time.Minute {
+		t.Errorf("lag = %v, want 10m", e.Lag())
+	}
+	if got := len(s.Snapshot(t0.Add(10*time.Minute), time.Minute).Entries); got != 0 {
+		t.Errorf("snapshot = %d entries, want the lagging price kept out", got)
+	}
+	if got := len(s.Stale(t0.Add(10*time.Minute), time.Minute)); got != 1 {
+		t.Errorf("stale = %d, want 1", got)
+	}
+	// Heard from recently, priced long ago: the lagging signature.
+	seen, _ := s.LastSeen("book-a")
+	priced, _ := s.LastPriced("book-a")
+	if !seen.Equal(t0.Add(10*time.Minute)) || !priced.Equal(t0) {
+		t.Errorf("last seen %v last priced %v", seen, priced)
+	}
+}
+
+// Re-polling the same price at the same priced time dedupes: it
+// counts as unchanged and does not refresh the priced clock, so a
+// stale price cannot be kept alive by fetching it again.
+func TestUnchangedPollDoesNotRefreshPricedTime(t *testing.T) {
+	s := New()
+	m := market("book-a", "game1-ml", 1.91, 1.91)
+	m.UpdatedAt = t0
+	if _, err := s.Update(feed("book-a", t0, m)); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := s.UpdateDetailed(feed("book-a", t0.Add(5*time.Minute), m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Changed != 0 || stats.Unchanged != 1 {
+		t.Errorf("stats = %+v, want 0 changed 1 unchanged", stats)
+	}
+	e, _ := s.Get("book-a", "game1-ml")
+	if !e.PricedAt.Equal(t0) || !e.FetchedAt.Equal(t0.Add(5*time.Minute)) {
+		t.Errorf("priced %v fetched %v, want priced pinned at t0", e.PricedAt, e.FetchedAt)
+	}
+	if got := len(s.Snapshot(t0.Add(5*time.Minute), time.Minute).Entries); got != 0 {
+		t.Errorf("snapshot = %d, want re-fetching not to revive the price", got)
+	}
+	// Same price, newer priced time: the book repriced and held.
+	// That is fresh again, still not a change.
+	m.UpdatedAt = t0.Add(6 * time.Minute)
+	stats, err = s.UpdateDetailed(feed("book-a", t0.Add(6*time.Minute), m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Changed != 0 || stats.Unchanged != 0 {
+		t.Errorf("stats = %+v, want repriced-and-held counted as neither", stats)
+	}
+	if got := len(s.Snapshot(t0.Add(6*time.Minute), time.Minute).Entries); got != 1 {
+		t.Errorf("snapshot = %d, want the repriced price back in", got)
+	}
+}
+
+// An older priced time loses even when its fetch lands last, and a
+// priced time ahead of our clock is clamped to the fetch.
+func TestOlderPricedTimeLosesAndFutureClamps(t *testing.T) {
+	s := New()
+	newer := market("book-a", "game1-ml", 2.00, 1.83)
+	newer.UpdatedAt = t0.Add(time.Minute)
+	if _, err := s.Update(feed("book-a", t0.Add(time.Minute), newer)); err != nil {
+		t.Fatal(err)
+	}
+	older := market("book-a", "game1-ml", 1.91, 1.91)
+	older.UpdatedAt = t0
+	stats, err := s.UpdateDetailed(feed("book-a", t0.Add(2*time.Minute), older))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.IgnoredOlder != 1 || stats.Changed != 0 {
+		t.Errorf("stats = %+v, want the older price ignored", stats)
+	}
+	e, _ := s.Get("book-a", "game1-ml")
+	if e.Market.Outcomes[0].Odds != 2.00 {
+		t.Errorf("stored odds = %v, want the newer 2.00 kept", e.Market.Outcomes[0].Odds)
+	}
+
+	future := market("book-b", "game1-ml", 1.91, 1.91)
+	future.UpdatedAt = t0.Add(time.Hour) // book clock ahead of ours
+	if _, err := s.Update(feed("book-b", t0, future)); err != nil {
+		t.Fatal(err)
+	}
+	e, _ = s.Get("book-b", "game1-ml")
+	if !e.PricedAt.Equal(t0) || e.Lag() != 0 {
+		t.Errorf("priced %v lag %v, want clamped to fetch", e.PricedAt, e.Lag())
+	}
+}

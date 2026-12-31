@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 )
 
 // Decimal is a price in decimal format. Valid prices are above 1.0, since
@@ -91,6 +92,12 @@ type Market struct {
 	Book     string    `json:"book"`
 	Event    string    `json:"event"`
 	Outcomes []Outcome `json:"outcomes"`
+	// UpdatedAt is when the book last priced this market, as the
+	// feed itself reports it. Zero means the feed did not say, and
+	// freshness falls back to when the feed was fetched. The two
+	// differ exactly when a book lags: we fetched a second ago, but
+	// the price inside is minutes old.
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
 func (m Market) Validate() error {

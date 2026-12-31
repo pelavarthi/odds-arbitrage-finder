@@ -332,3 +332,37 @@ func TestOddsAPISourcePartialSports(t *testing.T) {
 		t.Fatalf("guarded feeds %d err %v, want partial kept", len(feeds), err)
 	}
 }
+
+// Freshness with real latency: book-b's price was set ten minutes
+// ago even though the fetch is current, so it is stale, the
+// arbitrage it would have anchored never alerts, and the report
+// names the stale book. A second identical poll dedupes.
+func TestPollOnceLaggingBookDoesNotAlert(t *testing.T) {
+	sink := alert.SinkFunc(func(a alert.Alert) error {
+		t.Fatalf("lagging price alerted: %+v", a)
+		return nil
+	})
+	lagging := market("book-b", "game1-ml", 1.80, 2.10)
+	lagging.UpdatedAt = testNow.Add(-10 * time.Minute)
+	src := &fakeSource{name: "the-odds-api", feeds: []provider.Feed{
+		feed("book-a", testNow, market("book-a", "game1-ml", 2.10, 1.80)),
+		feed("book-b", testNow, lagging),
+	}}
+	runner := newRunner(t, sink, src)
+	report := runner.PollOnce(context.Background())
+	if report.FreshMarkets != 1 || report.StaleMarkets != 1 {
+		t.Fatalf("fresh %d stale %d, want 1 and 1", report.FreshMarkets, report.StaleMarkets)
+	}
+	if len(report.StaleBooks) != 1 || report.StaleBooks[0] != "book-b" {
+		t.Fatalf("stale books %v, want [book-b]", report.StaleBooks)
+	}
+	if len(report.Alerts) != 0 {
+		t.Fatalf("alerts %d, want none off a lagging leg", len(report.Alerts))
+	}
+
+	report = runner.PollOnce(context.Background())
+	if report.Changed["book-a"] != 0 || report.Unchanged["book-a"] != 1 {
+		t.Fatalf("second poll changed %v unchanged %v, want deduped",
+			report.Changed, report.Unchanged)
+	}
+}
