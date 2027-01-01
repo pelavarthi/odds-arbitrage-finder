@@ -133,8 +133,17 @@ line reports stale markets and names the stale books, and `-max-age`
 time detection will use. Each
 `-sport` is one The Odds API call per poll, so the interval is a
 credit decision: the free tier is 500 credits a month, and polling
-one sport every minute would burn that in about eight hours. Kalshi
-reads are free and need no key.
+one sport every minute would burn that in about eight hours. A
+quota budget keeps it safe to leave running: it reads the credits
+left off the API's `x-requests-remaining` header and spreads them
+over the rest of the month (500 credits is a poll roughly every 90
+minutes for one sport), skipping the odds source between its
+allowed polls while Kalshi — free, no key — and the alert scan keep
+the base cadence. A 429 backs the odds source off, honoring
+`Retry-After`, without stopping detection on prices already fresh.
+`-monthly-credits` sets the allowance (default 500; 0 disables the
+budget and polls at the raw interval). Each poll line reports the
+credits left and when the next odds poll is allowed.
 
 ## Query the log
 
@@ -173,10 +182,9 @@ books' own latency decide how fresh a price is, not the scan.
 
 ## Limitations
 
-- Live polling does not budget API credits yet: `-interval` and the
-  `-sport` list are the only knobs, and the defaults will exhaust a
-  free The Odds API key if left running. Quota-aware polling is
-  planned; until then, poll sparingly or use `-once`.
+- The quota budget spreads credits evenly over the month; it does
+  not yet save them for game time, when prices move most. Polling
+  faster near tip-off is part of the watch-mode work still to come.
 - Detection assumes the quoted prices can actually be bet at the
   computed stakes. Real books limit stakes, move prices, and
   sometimes void bets, so a found arbitrage is a price gap, not a

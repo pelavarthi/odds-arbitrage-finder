@@ -16,6 +16,7 @@ package live
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -103,6 +104,22 @@ func (c Config) validate() error {
 	return nil
 }
 
+// SkipError is a source deliberately not fetched this poll — the
+// quota budget shut its gate. It is not a failure: PollOnce records
+// it under Report.Skipped, not Errors, and detection still runs on
+// the fresh snapshot, so a metered source backing off never takes
+// the alert path down with it.
+type SkipError struct {
+	Source string
+	Wait   time.Duration
+	Reason string
+}
+
+func (e *SkipError) Error() string {
+	return fmt.Sprintf("%s skipped: %s (next poll in %s)",
+		e.Source, e.Reason, e.Wait.Round(time.Second))
+}
+
 // Report is what one poll did. Changed counts new or repriced
 // markets per book; Errors is per source, so a partial failure still
 // shows the books that updated. CompareErrors holds markets whose
@@ -113,13 +130,15 @@ type Report struct {
 	Changed       map[string]int
 	Unchanged     map[string]int // re-polled at the same price and priced time
 	Errors        map[string]error
+	Skipped       map[string]string // source -> why it sat this poll out
 	CompareErrors map[string]error
 	FreshMarkets  int      // store entries inside MaxAge at scan time
 	StaleMarkets  int      // entries kept out of detection by MaxAge
 	StaleBooks    []string // books with at least one stale entry, sorted
 	Tables        int      // markets lined up for detection
 	Alerts        []alert.Alert
-	ScanError     error // alerter/sink failure, if any
+	ScanError     error         // alerter/sink failure, if any
+	NextWait      time.Duration // how long Run waits before the next poll
 }
 
 // OK reports whether the poll fetched, compared, and scanned cleanly.
@@ -188,6 +207,7 @@ func (r *Runner) PollOnce(ctx context.Context) Report {
 		Changed:       make(map[string]int),
 		Unchanged:     make(map[string]int),
 		Errors:        make(map[string]error),
+		Skipped:       make(map[string]string),
 		CompareErrors: make(map[string]error),
 	}
 	var mu sync.Mutex
@@ -211,7 +231,12 @@ func (r *Runner) PollOnce(ctx context.Context) Report {
 				report.Unchanged[feed.Book] += stats.Unchanged
 			}
 			if err != nil {
-				report.Errors[src.Name()] = err
+				var skip *SkipError
+				if errors.As(err, &skip) {
+					report.Skipped[src.Name()] = skip.Error()
+				} else {
+					report.Errors[src.Name()] = err
+				}
 			}
 		}(src)
 	}
@@ -235,7 +260,35 @@ func (r *Runner) PollOnce(ctx context.Context) Report {
 	alerts, err := r.alerter.Scan(tables, report.At)
 	report.Alerts = alerts
 	report.ScanError = err
+	report.NextWait = r.nextWait()
 	return report
+}
+
+// nextWait is how long Run sleeps before the next poll: the
+// earliest any source wants waking. A source with no opinion (a
+// free feed) counts as the configured interval; a metered source
+// under a quota budget reports its budget wait, which can be far
+// longer. With only the metered source the loop sleeps the whole
+// budget wait instead of waking every interval to skip it; with a
+// free source alongside, the free cadence wins and the metered
+// source simply sits out the polls in between.
+func (r *Runner) nextWait() time.Duration {
+	wait := r.cfg.Interval
+	for i, src := range r.sources {
+		w := r.cfg.Interval
+		if nw, ok := src.(interface{ NextWait() time.Duration }); ok {
+			if got := nw.NextWait(); got > 0 {
+				w = got
+			}
+		}
+		if i == 0 || w < wait {
+			wait = w
+		}
+	}
+	if wait <= 0 {
+		return r.cfg.Interval
+	}
+	return wait
 }
 
 // Run polls immediately, then every interval, until ctx is
@@ -245,8 +298,6 @@ func (r *Runner) PollOnce(ctx context.Context) Report {
 // onPoll, if set, sees each report; it runs on Run's goroutine, so
 // it should be quick.
 func (r *Runner) Run(ctx context.Context, onPoll func(Report)) error {
-	ticker := time.NewTicker(r.cfg.Interval)
-	defer ticker.Stop()
 	for {
 		report := r.PollOnce(ctx)
 		if onPoll != nil {
@@ -255,10 +306,15 @@ func (r *Runner) Run(ctx context.Context, onPoll func(Report)) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		// A timer, not a ticker: the wait adapts per poll, so a
+		// quota budget stretching the metered source to hourly
+		// stretches the sleep too when nothing else is due.
+		timer := time.NewTimer(report.NextWait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

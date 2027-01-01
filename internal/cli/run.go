@@ -12,6 +12,7 @@ import (
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/kalshi"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/live"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/oddsapi"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/quota"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/resilience"
 )
 
@@ -41,10 +42,13 @@ func (s *stringList) Set(value string) error {
 //
 // Each -sport is one The Odds API call per poll, so the interval is
 // a credit decision, not just a freshness one: at the default 1m a
-// single sport burns 1,440 credits a day against a free tier of 500
-// a month. The default is a starting point for trying it, and the
-// quota budgeting that makes it safe to leave running is its own
-// chunk. Kalshi reads are free and need no key.
+// single sport would burn 1,440 credits a day against a free tier
+// of 500 a month. The quota budget makes it safe to leave running:
+// it reads the remaining credits off the API's response headers and
+// spreads them over the rest of the month, skipping the metered
+// source between its allowed polls while Kalshi (free, no key) and
+// the alert scan keep the base cadence. -monthly-credits 0 turns
+// the budget off and polls at the raw interval.
 func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("run", stderr)
 	interval := fs.Duration("interval", time.Minute, "poll interval")
@@ -53,11 +57,16 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	stake := fs.Float64("stake", 100, "total stake the alert split is sized on")
 	cooldown := fs.Duration("cooldown", 10*time.Minute, "quiet period before an unchanged arbitrage re-alerts")
 	once := fs.Bool("once", false, "poll once and exit")
+	monthlyCredits := fs.Int("monthly-credits", 500, "The Odds API credits per month to budget across (0 = no budget)")
 	var sports, series stringList
 	fs.Var(&sports, "sport", "The Odds API sport key to poll, e.g. basketball_nba (repeatable, needs ODDS_API_KEY)")
 	fs.Var(&series, "kalshi-series", "Kalshi series ticker to poll, e.g. KXFEDDECISION (repeatable, no key)")
 	if ok, code := parseFlags(fs, args, stdout); !ok {
 		return code
+	}
+	if *monthlyCredits < 0 {
+		fmt.Fprintln(stderr, "run: -monthly-credits must not be negative")
+		return 2
 	}
 	if len(sports) == 0 && len(series) == 0 {
 		fmt.Fprintln(stderr, "run: name at least one -sport or -kalshi-series to poll")
@@ -71,6 +80,7 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	var sources []live.Source
+	var budget *quota.Budget
 	if len(sports) > 0 {
 		client, err := oddsapi.NewFromEnv("", oddsapi.Config{})
 		if err != nil {
@@ -91,6 +101,25 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(stderr, "run: %v\n", err)
 			return 1
+		}
+		if *monthlyCredits > 0 {
+			// One credit per sport per poll: h2h in one region.
+			// The budget only slows this source down from the
+			// base interval, never speeds it up.
+			budget, err = quota.New(quota.Config{
+				MonthlyCredits: *monthlyCredits,
+				CostPerPoll:    len(sports),
+				MinInterval:    *interval,
+			})
+			if err != nil {
+				fmt.Fprintf(stderr, "run: %v\n", err)
+				return 2
+			}
+			guarded, err = live.Budgeted(guarded, budget, client)
+			if err != nil {
+				fmt.Fprintf(stderr, "run: %v\n", err)
+				return 1
+			}
 		}
 		sources = append(sources, guarded)
 	}
@@ -137,6 +166,18 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s poll: %d changed, %d fresh markets, %d stale, %d tables, %d alert(s)\n",
 			report.At.Format("15:04:05"), changed, report.FreshMarkets,
 			report.StaleMarkets, report.Tables, len(report.Alerts))
+		for _, name := range sortedKeys(report.Skipped) {
+			fmt.Fprintf(stdout, "  %s\n", report.Skipped[name])
+		}
+		if budget != nil {
+			st := budget.Status(report.At)
+			kind := "estimated"
+			if st.Known {
+				kind = "reported by the API"
+			}
+			fmt.Fprintf(stdout, "  credits: %d left this month (%s), next odds poll in %s\n",
+				st.Remaining, kind, st.Wait.Round(time.Second))
+		}
 		if len(report.StaleBooks) > 0 {
 			fmt.Fprintf(stdout, "  stale books (priced too long ago): %s\n",
 				strings.Join(report.StaleBooks, ", "))
@@ -156,7 +197,11 @@ func runLive(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		printReport(runner.PollOnce(ctx))
 		return 0
 	}
-	fmt.Fprintf(stdout, "polling every %s; ctrl-c to stop\n", *interval)
+	if budget != nil {
+		fmt.Fprintf(stdout, "polling every %s; the odds source waits longer when the credit budget says so; ctrl-c to stop\n", *interval)
+	} else {
+		fmt.Fprintf(stdout, "polling every %s; ctrl-c to stop\n", *interval)
+	}
 	if err := runner.Run(ctx, printReport); err != nil {
 		fmt.Fprintf(stderr, "run: %v\n", err)
 		return 1

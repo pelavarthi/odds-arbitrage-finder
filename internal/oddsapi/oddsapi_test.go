@@ -308,3 +308,58 @@ func TestNewFromEnvNeedsKey(t *testing.T) {
 		t.Errorf("name = %q", c.Name())
 	}
 }
+
+func TestUsageCapturedFromCreditHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Requests-Remaining", "487")
+		w.Header().Set("X-Requests-Used", "13")
+		w.Header().Set("X-Requests-Last", "1")
+		w.Write(fixture(t, "odds_h2h_american.json"))
+	}))
+	t.Cleanup(srv.Close)
+	client := newClient(t, srv.URL, Config{})
+	if _, ok := client.Usage(); ok {
+		t.Fatal("usage reported before any response")
+	}
+	if _, err := client.Odds(context.Background(), "basketball_nba"); err != nil {
+		t.Fatal(err)
+	}
+	usage, ok := client.Usage()
+	if !ok || usage.Remaining != 487 || usage.Used != 13 || usage.LastCost != 1 {
+		t.Errorf("usage %+v ok %v, want 487/13/1 from the headers", usage, ok)
+	}
+	if usage.At.IsZero() {
+		t.Error("usage carries no arrival time")
+	}
+}
+
+func TestUsageCapturedOnRateLimitAndKeptWithoutHeaders(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.Header().Set("X-Requests-Remaining", "0")
+			w.Header().Set("X-Requests-Used", "500")
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "quota exceeded", http.StatusTooManyRequests)
+			return
+		}
+		w.Write(fixture(t, "odds_h2h_american.json")) // no credit headers
+	}))
+	t.Cleanup(srv.Close)
+	client := newClient(t, srv.URL, Config{})
+	if _, err := client.Odds(context.Background(), "basketball_nba"); err == nil {
+		t.Fatal("429 swallowed")
+	}
+	usage, ok := client.Usage()
+	if !ok || usage.Remaining != 0 {
+		t.Fatalf("usage %+v ok %v, want the 429's remaining 0", usage, ok)
+	}
+	// A later response without the headers must not erase the truth.
+	if _, err := client.Odds(context.Background(), "basketball_nba"); err != nil {
+		t.Fatal(err)
+	}
+	if usage, _ := client.Usage(); usage.Remaining != 0 || usage.Used != 500 {
+		t.Errorf("usage %+v, want the last reported values kept", usage)
+	}
+}

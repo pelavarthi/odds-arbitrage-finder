@@ -34,6 +34,7 @@ func TestRunRejectsBadFlags(t *testing.T) {
 		{"run", "-sport", "basketball_nba,,bad"},
 		{"run", "-kalshi-series", "lowercase"},
 		{"run", "-interval", "0", "-kalshi-series", "KXFEDDECISION"},
+		{"run", "-monthly-credits", "-1", "-sport", "basketball_nba"},
 	} {
 		var stdout, stderr strings.Builder
 		if code := Run(context.Background(), args, &stdout, &stderr, time.Now()); code != 2 {

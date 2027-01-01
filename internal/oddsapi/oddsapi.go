@@ -30,12 +30,15 @@ import (
 	"math"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/httpprovider"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/odds"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/provider"
+	"github.com/pelavarthi/odds-arbitrage-finder/internal/quota"
 	"github.com/pelavarthi/odds-arbitrage-finder/internal/resilience"
 )
 
@@ -84,6 +87,13 @@ type Client struct {
 	regions string
 	format  OddsFormat
 	now     func() time.Time
+
+	// usage is the last credit accounting the API reported in its
+	// response headers, kept for the quota budget. Guarded because
+	// the poller writes it while the report printer reads it.
+	mu       sync.Mutex
+	usage    quota.Usage
+	hasUsage bool
 }
 
 // New builds a Client over an httpprovider client the caller
@@ -139,12 +149,40 @@ func NewFromEnv(apiKeyEnv string, cfg Config) (*Client, error) {
 
 func (c *Client) Name() string { return c.http.Name() }
 
+// Usage returns the credit accounting from the most recent
+// response's x-requests-* headers. ok is false until a response
+// actually carries them. It is recorded on error responses too: a
+// 429's headers are exactly when the budget most needs the truth.
+func (c *Client) Usage() (quota.Usage, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.usage, c.hasUsage
+}
+
+// recordUsage lifts the credit headers off a response. A response
+// without a parseable remaining count leaves the last known usage
+// in place rather than overwriting truth with a guess.
+func (c *Client) recordUsage(resp httpprovider.Response) {
+	remaining, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Requests-Remaining")))
+	if err != nil {
+		return
+	}
+	used, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Requests-Used")))
+	last, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Requests-Last")))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.usage = quota.Usage{Remaining: remaining, Used: used, LastCost: last, At: c.now()}
+	c.hasUsage = true
+}
+
 // Sports lists the leagues currently in season. The list changes
 // rarely, so callers should cache it rather than spend a call (and
 // the credits) on every poll.
 func (c *Client) Sports(ctx context.Context) ([]Sport, error) {
 	var wire []sportJSON
-	if _, err := c.http.GetJSON(ctx, "/v4/sports/", nil, &wire); err != nil {
+	resp, err := c.http.GetJSON(ctx, "/v4/sports/", nil, &wire)
+	c.recordUsage(resp)
+	if err != nil {
 		return nil, err
 	}
 	sports := make([]Sport, 0, len(wire))
@@ -181,7 +219,9 @@ func (c *Client) Odds(ctx context.Context, sport string) ([]provider.Feed, error
 	}
 	var wire []eventJSON
 	path := "/v4/sports/" + sport + "/odds/"
-	if _, err := c.http.GetJSON(ctx, path, query, &wire); err != nil {
+	resp, err := c.http.GetJSON(ctx, path, query, &wire)
+	c.recordUsage(resp)
+	if err != nil {
 		return nil, err
 	}
 	feeds, err := mapEvents(wire, sport, c.format, c.now())
